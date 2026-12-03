@@ -1,5 +1,24 @@
 ## Welcome to Moqui Framework
 
+### Build Moqui 4 locally
+
+Use Java 21 and the Gradle 9.2 wrapper from the assembled Moqui 4 checkout.
+Include the Moqui 4 runtime, application components, and their compatibility
+changes before building. Run from the framework root:
+
+```bash
+java -version
+./gradlew --version
+./gradlew --no-daemon addRuntime
+sha256sum moqui-plus-runtime.war
+```
+
+The output is `moqui-plus-runtime.war` in the framework root. The build
+assembles the runtime and component JARs. It needs access to the configured
+Gradle and Maven repositories. Building the WAR does not need Docker Hub
+credentials.
+
+
 [![license](https://img.shields.io/badge/license-CC0%201.0%20Universal-blue.svg)](https://github.com/moqui/moqui-framework/blob/master/LICENSE.md)
 [![build](https://travis-ci.org/moqui/moqui-framework.svg)](https://travis-ci.org/moqui/moqui-framework)
 [![release](https://img.shields.io/github/release/moqui/moqui-framework.svg)](https://github.com/moqui/moqui-framework/releases)
