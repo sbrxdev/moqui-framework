@@ -14,9 +14,14 @@
 package org.moqui.impl.screen
 
 import freemarker.template.Template
+
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.transform.CompileStatic
+
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+
 import org.moqui.BaseArtifactException
 import org.moqui.BaseException
 import org.moqui.context.*
@@ -26,9 +31,6 @@ import org.moqui.entity.EntityException
 import org.moqui.entity.EntityList
 import org.moqui.entity.EntityListIterator
 import org.moqui.entity.EntityValue
-import org.moqui.impl.entity.EntityFacadeImpl
-import org.moqui.screen.ScreenTest
-import org.moqui.util.WebUtilities
 import org.moqui.impl.context.ArtifactExecutionInfoImpl
 import org.moqui.impl.context.ContextJavaUtil
 import org.moqui.impl.context.ExecutionContextFactoryImpl
@@ -36,22 +38,23 @@ import org.moqui.impl.context.ExecutionContextImpl
 import org.moqui.impl.context.ResourceFacadeImpl
 import org.moqui.impl.context.WebFacadeImpl
 import org.moqui.impl.entity.EntityDefinition
+import org.moqui.impl.entity.EntityFacadeImpl
 import org.moqui.impl.entity.EntityValueBase
 import org.moqui.impl.screen.ScreenDefinition.ResponseItem
 import org.moqui.impl.screen.ScreenDefinition.SubscreensItem
 import org.moqui.impl.screen.ScreenForm.FormInstance
 import org.moqui.impl.screen.ScreenUrlInfo.UrlInstance
+import org.moqui.resource.ResourceReference
 import org.moqui.screen.ScreenRender
+import org.moqui.screen.ScreenTest
 import org.moqui.util.ContextStack
 import org.moqui.util.MNode
-import org.moqui.resource.ResourceReference
 import org.moqui.util.ObjectUtilities
 import org.moqui.util.StringUtilities
+import org.moqui.util.WebUtilities
+
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-
-import javax.servlet.http.HttpServletRequest
-import javax.servlet.http.HttpServletResponse
 
 @CompileStatic
 class ScreenRenderImpl implements ScreenRender {
@@ -1203,7 +1206,15 @@ class ScreenRenderImpl implements ScreenRender {
         return ""
     }
 
-    String renderSectionInclude(MNode sectionIncludeNode) {
+    MNode getSectionIncludedNode(MNode sectionIncludeNode) {
+        ScreenDefinition sd = getActiveScreenDef()
+        String sectionName = getSectionIncludeName(sectionIncludeNode)
+        ScreenSection section = sd.getSection(sectionName)
+        if (section == null) throw new BaseArtifactException("No section with name [${sectionName}] in screen [${sd.location}]")
+        return section.sectionNode
+    }
+
+    String getSectionIncludeName(MNode sectionIncludeNode) {
         String sectionLocation = sectionIncludeNode.attribute("location")
         String sectionName = sectionIncludeNode.attribute("name")
         boolean isDynamic = (sectionLocation != null && sectionLocation.contains('${')) || (sectionName != null && sectionName.contains('${'))
@@ -1214,10 +1225,13 @@ class ScreenRenderImpl implements ScreenRender {
             String cacheName = sectionLocation + "#" + sectionName
             if (sd.sectionByName.get(cacheName) == null) sd.pullSectionInclude(sectionIncludeNode)
             // logger.warn("sd.sectionByName ${sd.sectionByName}")
-            return renderSection(cacheName)
+            return cacheName
         } else {
-            return renderSection(sectionName)
+            return sectionName
         }
+    }
+    String renderSectionInclude(MNode sectionIncludeNode) {
+        renderSection(getSectionIncludeName(sectionIncludeNode))
     }
 
     MNode getFormNode(String formName) {
@@ -1416,7 +1430,7 @@ class ScreenRenderImpl implements ScreenRender {
     String pushContext() { ec.contextStack.push(); return "" }
     String popContext() { ec.contextStack.pop(); return "" }
 
-    /** Call this at the beginning of a form-single or for form-list.@first-row-map and @last-row-map. Always call popContext() at the end of the form! */
+    /** Call this at the beginning of a form-single or for form-list.@map-first-row and @map-last-row. Always call popContext() at the end of the form! */
     String pushSingleFormMapContext(String mapExpr) {
         ContextStack cs = ec.contextStack
         Map valueMap = null
@@ -1429,6 +1443,13 @@ class ScreenRenderImpl implements ScreenRender {
         cs.put("_formMap", valueMap)
 
         return ""
+    }
+    Map getSingleFormMap(String mapExpr) {
+        Map valueMap = null
+        if (mapExpr != null && !mapExpr.isEmpty()) valueMap = (Map) ec.resourceFacade.expression(mapExpr, null)
+        if (valueMap instanceof EntityValue) valueMap = ((EntityValue) valueMap).getMap()
+        if (valueMap == null) valueMap = new HashMap()
+        return valueMap
     }
     String startFormListRow(ScreenForm.FormListRenderInfo listRenderInfo, Object listEntry, int index, boolean hasNext) {
         ContextStack cs = ec.contextStack
@@ -1647,7 +1668,7 @@ class ScreenRenderImpl implements ScreenRender {
         int afnSize = allFieldNodes.size()
         for (int i = 0; i < afnSize; i++) {
             MNode fieldNode = (MNode) allFieldNodes.get(i)
-            addFormFieldValue(fieldNode, fieldValues, false)
+            addFormFieldValue(fieldNode, fieldValues, (char) 'r')
         }
         return fieldValues
     }
@@ -1662,7 +1683,7 @@ class ScreenRenderImpl implements ScreenRender {
         int afnSize = allFieldNodes.size()
         for (int i = 0; i < afnSize; i++) {
             MNode fieldNode = (MNode) allFieldNodes.get(i)
-            addFormFieldValue(fieldNode, fieldValues, true)
+            addFormFieldValue(fieldNode, fieldValues, (char) 'h')
         }
 
         // add orderByField
@@ -1695,11 +1716,11 @@ class ScreenRenderImpl implements ScreenRender {
         ArrayList<Map<String, Object>> outRows = new ArrayList<>(rowsSize)
         for (int ri = 0; ri < rowsSize; ri++) {
             Map<String, Object> row = (Map<String, Object>) listObject.get(ri)
-            outRows.add(transformFormListRow(renderInfo, row))
+            outRows.add(transformFormListRow(renderInfo, row, (char) 'r'))
         }
         return outRows
     }
-    Map<String, Object> transformFormListRow(ScreenForm.FormListRenderInfo renderInfo, Map<String, Object> row) {
+    Map<String, Object> transformFormListRow(ScreenForm.FormListRenderInfo renderInfo, Map<String, Object> row, char rowType) {
         ArrayList<MNode> fieldNodeList = renderInfo.getFormNode().children("field")
         int fieldNodeListSize = fieldNodeList.size()
         Set<String> displayedFields = renderInfo.getDisplayedFields()
@@ -1719,7 +1740,7 @@ class ScreenRenderImpl implements ScreenRender {
                 cs.push(row)
                 cs.push()
                 try {
-                    addFormFieldValue(fieldNode, outRow, false)
+                    addFormFieldValue(fieldNode, outRow, rowType)
                 } finally {
                     cs.pop()
                     cs.pop()
@@ -1731,12 +1752,18 @@ class ScreenRenderImpl implements ScreenRender {
     }
 
     // NOTE: this takes a fieldValues Map as a parameter to populate because a singe form field may have multiple values
-    void addFormFieldValue(MNode fieldNode, Map<String, Object> fieldValues, boolean useHeader) {
+    void addFormFieldValue(MNode fieldNode, Map<String, Object> fieldValues, char rowType) {
         String fieldName = fieldNode.attribute("name")
 
         MNode activeSubNode = (MNode) null
-        if (useHeader) {
+        if (rowType == (char) 'h') {
             activeSubNode = fieldNode.first("header-field")
+        } else if (rowType == (char) 'f') {
+            activeSubNode = fieldNode.first("first-row-field")
+        } else if (rowType == (char) 's') {
+            activeSubNode = fieldNode.first("second-row-field")
+        } else if (rowType == (char) 'l') {
+            activeSubNode = fieldNode.first("last-row-field")
         } else {
             ArrayList<MNode> condFieldNodeList = fieldNode.children("conditional-field")
             for (int j = 0; j < condFieldNodeList.size(); j++) {
@@ -1799,6 +1826,7 @@ class ScreenRenderImpl implements ScreenRender {
                 String fieldValue = (String) null
                 String textAttr = widgetNode.attribute("text")
                 String currencyAttr = widgetNode.attribute("currency-unit-field")
+                String currencyNoSymbolAttr = widgetNode.attribute("currency-hide-symbol")
                 if (textAttr != null && ! textAttr.isEmpty()) {
                     String textMapAttr = widgetNode.attribute("text-map")
                     Map textMap = (Map) null
@@ -1809,9 +1837,16 @@ class ScreenRenderImpl implements ScreenRender {
                     } else {
                         fieldValue = ec.resourceFacade.expand(textAttr, null)
                     }
-                    if (currencyAttr != null && !currencyAttr.isEmpty())
-                        fieldValue = ec.l10nFacade.formatCurrency(fieldValue, ec.resourceFacade.expression(currencyAttr, null) as String)
+                    if (currencyAttr != null && !currencyAttr.isEmpty()) {
+                        if (currencyNoSymbolAttr == "true")
+                            fieldValue = ec.l10nFacade.formatCurrencyNoSymbol(fieldValue, ec.resourceFacade.expression(currencyAttr, null) as String)
+                        else
+                            fieldValue = ec.l10nFacade.formatCurrency(fieldValue, ec.resourceFacade.expression(currencyAttr, null) as String)
+                    }
                 } else if (currencyAttr != null && !currencyAttr.isEmpty()) {
+                    if (currencyNoSymbolAttr == "true")
+                        fieldValue = ec.l10nFacade.formatCurrencyNoSymbol(getFieldValue(fieldNode, ""), ec.resourceFacade.expression(currencyAttr, null) as String)
+                    else
                     fieldValue = ec.l10nFacade.formatCurrency(getFieldValue(fieldNode, ""), ec.resourceFacade.expression(currencyAttr, null) as String)
                 } else {
                     fieldValue = getFieldValueString(widgetNode)
@@ -2026,7 +2061,8 @@ class ScreenRenderImpl implements ScreenRender {
         return transValue
     }
 
-    Map<String, Object> makeFormListSingleMap(ScreenForm.FormListRenderInfo renderInfo, Map<String, Object> listEntry, UrlInstance formTransitionUrl) {
+    Map<String, Object> makeFormListSingleMap(ScreenForm.FormListRenderInfo renderInfo, Map<String, Object> listEntry,
+            UrlInstance formTransitionUrl, String rowType) {
         MNode formNode = renderInfo.getFormNode()
         Map<String, Object> outMap = new LinkedHashMap<>()
 
@@ -2035,7 +2071,7 @@ class ScreenRenderImpl implements ScreenRender {
         outMap.putAll(getFormHiddenParameters(formNode))
 
         // listEntry fields before boilerplate fields below
-        Map<String, Object> row = transformFormListRow(renderInfo, listEntry)
+        Map<String, Object> row = transformFormListRow(renderInfo, listEntry, rowType.charAt(0))
         outMap.putAll(row)
 
         outMap.put("moquiFormName", formNode.attribute("name"))
@@ -2045,7 +2081,8 @@ class ScreenRenderImpl implements ScreenRender {
 
         return outMap
     }
-    Map<String, Object> makeFormListMultiMap(ScreenForm.FormListRenderInfo renderInfo, ArrayList<Map<String, Object>> listObject, UrlInstance formTransitionUrl) {
+    Map<String, Object> makeFormListMultiMap(ScreenForm.FormListRenderInfo renderInfo,
+            ArrayList<Map<String, Object>> listObject, UrlInstance formTransitionUrl) {
         MNode formNode = renderInfo.getFormNode()
         Map<String, Object> outMap = new LinkedHashMap<>()
 
@@ -2057,7 +2094,7 @@ class ScreenRenderImpl implements ScreenRender {
         int listSize = listObject.size()
         for (int i = 0; i < listSize; i++) {
             Map<String, Object> listEntry = (Map<String, Object>) listObject.get(i)
-            Map<String, Object> row = transformFormListRow(renderInfo, listEntry)
+            Map<String, Object> row = transformFormListRow(renderInfo, listEntry, (char) 'r')
             for (Map.Entry<String, Object> mapEntry in row.entrySet()) {
                 outMap.put(mapEntry.getKey() + "_" + i, mapEntry.getValue())
             }
@@ -2184,7 +2221,7 @@ class ScreenRenderImpl implements ScreenRender {
         // if no user theme see if group a user is in has a theme
         if (themeId == null || themeId.length() == 0) {
             // use reverse alpha so ALL_USERS goes last...
-            List<String> userGroupIdSet = new ArrayList(new TreeSet(ec.user.getUserGroupIdSet())).reverse(true)
+            List<String> userGroupIdSet = new ArrayList<String>(new TreeSet<String>(ec.user.getUserGroupIdSet())).reverse(true)
             EntityList groupThemeList = entityFacade.find("moqui.security.UserGroupScreenTheme")
                     .condition("userGroupId", "in", userGroupIdSet).condition("screenThemeTypeEnumId", stteId)
                     .orderBy("sequenceNum,-userGroupId").useCache(true).disableAuthz().list()
@@ -2336,6 +2373,7 @@ class ScreenRenderImpl implements ScreenRender {
                 boolean active = (nextItem == subscreensItem.name)
                 Map itemMap = [name:subscreensItem.name, title:ec.resource.expand(subscreensItem.menuTitle, ""),
                                path:screenPath, pathWithParams:pathWithParams, image:image, imageType:imageType]
+                if (subscreensItem.menuInclude) itemMap.menuInclude = true
                 if (active) itemMap.active = true
                 if (screenUrlInstance.disableLink) itemMap.disableLink = true
                 subscreensList.add(itemMap)

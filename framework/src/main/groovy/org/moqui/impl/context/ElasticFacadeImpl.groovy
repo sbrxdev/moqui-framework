@@ -168,7 +168,7 @@ class ElasticFacadeImpl implements ElasticFacade {
         private Map serverInfo = (Map) null
         private String esVersion = (String) null
         private boolean esVersionUnder7 = false
-        private boolean isOpenSearch = false
+        private boolean isOpenSearch = true
 
         ElasticClientImpl(MNode clusterNode, ExecutionContextFactoryImpl ecfi) {
             this.ecfi = ecfi
@@ -348,7 +348,7 @@ class ElasticFacadeImpl implements ElasticFacade {
             for (Map entry in actionSourceList) {
                 // look for _index fields in each Map, if found prefix
                 if (entry.size() == 1) {
-                    Map actionMap = entry.values().first()
+                    Map actionMap = (Map) entry.values().first()
                     Object _indexVal = actionMap.get("_index")
                     if (_indexVal != null && _indexVal instanceof String) actionMap.put("_index", prefixIndexName((String) _indexVal))
                 }
@@ -394,6 +394,7 @@ class ElasticFacadeImpl implements ElasticFacade {
 
             RestClient.RestResponse response = bulkResponse(index, actionSourceList, refresh)
             checkResponse(response, "Bulk operations", index)
+            checkBulkResponseErrors(response, "Bulk index", index)
         }
 
         @Override
@@ -490,7 +491,7 @@ class ElasticFacadeImpl implements ElasticFacade {
             RestClient.RestResponse response
             if (isOpenSearch) {
                 // see: https://opensearch.org/docs/latest/opensearch/point-in-time-api#create-a-pit
-                // requires 2.4.0 or later
+                // requires 3.4.0 or later
                 response = makeRestClient(Method.POST, index, "_search/point_in_time", [keep_alive:keepAlive]).call()
             } else {
                 // see: https://www.elastic.co/guide/en/elasticsearch/reference/7.10/paginate-search-results.html#scroll-search-results
@@ -512,7 +513,7 @@ class ElasticFacadeImpl implements ElasticFacade {
             RestClient.RestResponse response
             if (isOpenSearch) {
                 // see: https://opensearch.org/docs/latest/opensearch/point-in-time-api#delete-pits
-                // requires 2.4.0 or later
+                // requires 3.4.0 or later
                 response = makeRestClient(Method.DELETE, null, "_search/point_in_time", null)
                         .text(objectToJson([pit_id:[pitId]])).call()
             } else {
@@ -695,13 +696,23 @@ class ElasticFacadeImpl implements ElasticFacade {
             if (index == null) return null
             index = index.trim()
             if (index.isEmpty()) return null
-            return indexPrefix != null && !index.startsWith(indexPrefix) ? indexPrefix.concat(index) : index
+            // handle comma separated index names
+            return index.split(",").collect({
+                it = it.trim()
+                return indexPrefix != null && !it.startsWith(indexPrefix) ? indexPrefix.concat(it) : it
+            }).join(",")
+            // return indexPrefix != null && !index.startsWith(indexPrefix) ? indexPrefix.concat(index) : index
         }
         String unprefixIndexName(String index) {
             if (index == null) return null
             index = index.trim()
             if (index.isEmpty()) return null
-            return indexPrefix != null && index.startsWith(indexPrefix) ? index.substring(indexPrefix.length()) : index
+            // handle comma separated index names
+            return index.split(",").collect({
+                it = it.trim()
+                return indexPrefix != null && it.startsWith(indexPrefix) ? it.substring(indexPrefix.length()) : it
+            }).join(",")
+            // return indexPrefix != null && index.startsWith(indexPrefix) ? index.substring(indexPrefix.length()) : index
         }
     }
 
@@ -730,6 +741,33 @@ class ElasticFacadeImpl implements ElasticFacade {
         logger.error("ElasticSearch ${msg}${responseText ? '\nResponse: ' + responseText : ''}${requestUri ? '\nURI: ' + requestUri : ''}${requestBody ? '\nRequest: ' + requestBody : ''}")
 
         throw new BaseException(msg)
+    }
+
+    static void checkBulkResponseErrors(RestClient.RestResponse response, String operation, String index) {
+        if (response == null) return
+        try {
+            Map responseMap = (Map) jsonToObject(response.text())
+            if (responseMap.errors == true) {
+                List<Map> items = (List<Map>) responseMap.items
+                List<String> errorMessages = []
+                for (Map item in items) {
+                    Map itemMap = (Map) item.values().first()
+                    if (itemMap.error) {
+                        String errorMsg = "Doc ${itemMap._id ?: 'unknown'}: ${itemMap.error}"
+                        errorMessages.add(errorMsg)
+                        if (errorMessages.size() >= 10) break
+                    }
+                }
+                String msg = "${operation}${index ? ' on index ' + index : ''} had ${items?.size() ?: 0} items with errors"
+                if (errorMessages) msg += ":\n  " + errorMessages.join("\n  ")
+                logger.error("ElasticSearch ${msg}")
+                throw new BaseException(msg)
+            }
+        } catch (BaseException be) {
+            throw be
+        } catch (Throwable t) {
+            logger.error("Error checking bulk response for errors: ${t.toString()}")
+        }
     }
 
     static String objectToJson(Object jsonObject) {
