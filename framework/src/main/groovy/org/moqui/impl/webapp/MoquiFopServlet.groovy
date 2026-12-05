@@ -18,11 +18,11 @@ import org.moqui.context.ArtifactTarpitException
 import org.moqui.impl.context.ExecutionContextImpl
 import org.moqui.util.StringUtilities
 
-import javax.servlet.ServletConfig
-import javax.servlet.ServletException
-import javax.servlet.http.HttpServlet
-import javax.servlet.http.HttpServletRequest
-import javax.servlet.http.HttpServletResponse
+import jakarta.servlet.ServletConfig
+import jakarta.servlet.ServletException
+import jakarta.servlet.http.HttpServlet
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
 
 import org.moqui.screen.ScreenRender
 import org.moqui.context.ArtifactAuthorizationException
@@ -92,10 +92,12 @@ class MoquiFopServlet extends HttpServlet {
             if (logger.traceEnabled) logger.trace("XSL-FO content:\n${xslFoText}")
 
             String contentType = (String) ec.web.requestParameters."contentType" ?: "application/pdf"
+            if (contentType != "application/pdf" && contentType != "application/postscript") contentType = "application/pdf"
             response.setContentType(contentType)
 
             String filename = (ec.web.parameters.get("filename") as String) ?: (ec.web.parameters.get("saveFilename") as String)
             if (filename) {
+                filename = filename.replaceAll('[\r\n\"]', '')
                 String utfFilename = StringUtilities.encodeAsciiFilename(filename)
                 response.setHeader("Content-Disposition", "attachment; filename=\"${filename}\"; filename*=utf-8''${utfFilename}")
             } else {

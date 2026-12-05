@@ -12,8 +12,8 @@
 
     <!-- Locale and Time Zone Properties -->
     <default-property name="default_locale" value="en_US"/>
-    <default-property name="default_time_zone" value="US/Pacific"/>
-    <default-property name="database_time_zone" value="US/Pacific"/>
+    <default-property name="default_time_zone" value="UTC"/>
+    <default-property name="database_time_zone" value="UTC"/>
 
     <!-- Web App Properties -->
     <default-property name="webapp_http_host" value=""/>
@@ -27,19 +27,34 @@
     <default-property name="webapp_upload_executable_allow" value="false"/>
 
     <!--
-        While there is no default value for webapp_client_ip_header, embedded Jetty looks at Forwarded and
-        X-Forwarded-For headers via ForwardedRequestCustomizer (see MoquiStart.java); this is necessary so that
-        Jetty knows if a proxied request came via HTTPS vs HTTP, but is risky because clients can set a value for
-        the header to spoof any of these settings including a client IP address; if the outer-most proxy handles
-        X-Forwarded-For by always setting it to its client IP address instead of the common default behavior of
-        appending to an existing X-Forwarded-For header then it is fine, but to avoid this set webapp_client_ip_header
-        to something more reliable for the proxy used.
+        webapp_client_ip_header is how Moqui reads the client IP from a trusted proxy (X-Real-IP, CF-Connecting-IP,
+        CloudFront-Viewer-Address, or X-Forwarded-For if the outer-most proxy overwrites rather than appends).
+        Embedded Jetty still uses ForwardedRequestCustomizer for X-Forwarded-Proto / X-Proxied-Https so it knows
+        if a proxied request was HTTPS; it does not take the client address from X-Forwarded-For or Forwarded
+        (see MoquiStart.java).
 
         nginx-proxy: X-Real-IP (see https://github.com/nginx-proxy/nginx-proxy/blob/main/nginx.tmpl)
         Cloudflare: CF-Connecting-IP (or True-Client-IP if that feature is enabled)
         AWS Cloudfront: CloudFront-Viewer-Address (requires config in Cloudfront origin request policy)
     -->
     <default-property name="webapp_client_ip_header" value=""/>
+
+    <!--
+        user_privileged_groups: UserGroupMember create/update/delete for these groups is allowed only if the
+        caller is already a member (seed/install and disableAuthz skip the check). Comma-separated group IDs.
+        user_sealed_permissions: UserGroupPermission create/update/delete for these IDs is allowed only if the
+        caller already has that permission. Comma-separated permission IDs.
+    -->
+    <default-property name="user_privileged_groups" value="ADMIN,ADMIN_ADV"/>
+    <default-property name="user_sealed_permissions"
+            value="GROOVY_SHELL_WEB,SQL_RUNNER_WEB,SERVICE_LOAD_RUNNER,ADMIN_LOGIN_AS,ADMIN_PASSWORD,ElasticRemote,KibanaRemote,REST_SCHEMA"/>
+
+    <!--
+        email_allowed_hosts: comma-separated hostnames/IPs poll#EmailServer and send#Email may connect to.
+        Empty (default) allows any host. smtp.example.com matches example.com; notexample.com does not.
+        EmailServer.allowedToDomains is a separate recipient-domain filter.
+    -->
+    <default-property name="email_allowed_hosts" value=""/>
 
     <!-- Properties for the primary (transactional group) datasource -->
     <default-property name="entity_ds_db_conf" value="h2"/>
@@ -57,6 +72,8 @@
     <default-property name="entity_lock_track" value="false"/>
     <default-property name="entity_statement_timeout" value="false"/>
     <default-property name="entity_empty_db_load" value="seed,seed-initial,install"/>
+    <default-property name="entity_on_start_load_types" value="none"/>
+    <default-property name="entity_on_start_load_components" value=""/>
 
     <!-- Properties for a database clone; note that without overriding the transactional#clone1 datasource the default works only
         with MySQL and Postgres because of different properties on XADataSource classes of other JDBC drivers -->
@@ -81,7 +98,9 @@
     <default-property name="kibana_host" value="127.0.0.1"/>
     <default-property name="kibana_port" value="5601"/>
 
-    <tools empty-db-load="${entity_empty_db_load}" worker-queue="65535" worker-pool-core="16" worker-pool-max="32" worker-pool-alive="60">
+    <tools worker-queue="65535" worker-pool-core="16" worker-pool-max="32" worker-pool-alive="60"
+            empty-db-load="${entity_empty_db_load}"
+            on-start-load-types="${entity_on_start_load_types}" on-start-load-components="${entity_on_start_load_components}">
         <tool-factory class="org.moqui.impl.tools.MCacheToolFactory" init-priority="03" disabled="false"/>
         <!-- Apache Commons JCS, an alternative for distributed caches (cannot be used as local cache as requires Serializable keys/values just like Hazelcast) -->
         <!-- <tool-factory class="org.moqui.impl.tools.JCSCacheToolFactory" init-priority="09" disabled="true"/> -->
@@ -157,6 +176,8 @@
 
         <!-- this is a count of all artifact hits, expire once idle for over 15 minutes -->
         <cache name="artifact.tarpit.hits" expire-time-idle="900" max-elements="10000" value-type="ArrayList"/>
+        <!-- type=distributed shares replay keys when a real distributed factory is configured; default factory is local MCache. -->
+        <cache name="moqui.security.hmac.replay" type="distributed" expire-time-live="300" max-elements="10000" value-type="Boolean"/>
     </cache-list>
     <server-stats bin-length-seconds="900" visit-enabled="true" visit-ip-info-on-login="true" visitor-enabled="true">
         <!-- these are meant to be good production settings -->
@@ -217,13 +238,13 @@
             </servlet>
 
             <!-- ElasticSearch and Kibana proxy servlets, see above for auth filters on the same url-pattern -->
-            <servlet name="ElasticSearchProxy" class="org.eclipse.jetty.proxy.ProxyServlet$Transparent" load-on-startup="1" async-supported="true">
+            <servlet name="ElasticSearchProxy" class="org.eclipse.jetty.ee11.proxy.ProxyServlet$Transparent" load-on-startup="1" async-supported="true">
                 <!-- this proxies to the embedded ElasticSearch instance -->
                 <init-param name="proxyTo" value="${elasticsearch_url ?: 'http://127.0.0.1:9200'}"/>
                 <init-param name="prefix" value="/elastic"/>
                 <url-pattern>/elastic/*</url-pattern>
             </servlet>
-            <servlet name="KibanaProxy" class="org.eclipse.jetty.proxy.ProxyServlet$Transparent" load-on-startup="1" async-supported="true">
+            <servlet name="KibanaProxy" class="org.eclipse.jetty.ee11.proxy.ProxyServlet$Transparent" load-on-startup="1" async-supported="true">
                 <!-- this proxies to a Kibana instance run locally, in another container, etc -->
                 <!-- in kibana.yml set server.basePath: "/kibana" -->
                 <init-param name="proxyTo" value="http://${kibana_host}:${kibana_port}"/>
@@ -519,6 +540,7 @@
         <load-entity location="classpath://entity/ScreenEntities.xml"/>
         <load-entity location="classpath://entity/Screen.eecas.xml"/>
         <load-entity location="classpath://entity/SecurityEntities.xml"/>
+        <load-entity location="classpath://entity/Security.eecas.xml"/>
         <load-entity location="classpath://entity/ServerEntities.xml"/>
         <load-entity location="classpath://entity/ServiceEntities.xml"/>
         <load-entity location="classpath://entity/TestEntities.xml"/>

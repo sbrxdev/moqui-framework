@@ -17,8 +17,8 @@
     For JavaMail JavaDocs see: https://javamail.java.net/nonav/docs/api/index.html
  */
 
-import org.apache.commons.mail.DefaultAuthenticator
-import org.apache.commons.mail.HtmlEmail
+import org.apache.commons.mail2.jakarta.DefaultAuthenticator
+import org.apache.commons.mail2.jakarta.HtmlEmail
 import org.moqui.entity.EntityValue
 import org.moqui.impl.context.ExecutionContextImpl
 
@@ -61,6 +61,10 @@ try {
 
     String host = emailServer.smtpHost
     int port = (emailServer.smtpPort ?: "25") as int
+    if (!org.moqui.util.WebUtilities.hostAllowedByConf(host, org.moqui.util.SystemBinding.getPropOrEnv("email_allowed_hosts"))) {
+        ec.message.addError(ec.resource.expand('Email host ${host} is not in email_allowed_hosts', '', [host:host]))
+        return
+    }
 
     HtmlEmail email = new HtmlEmail()
     email.setCharset("utf-8")

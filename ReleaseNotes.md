@@ -1,21 +1,345 @@
-
-
 # Moqui Framework Release Notes
 
-## Release 3.1.0 - Not Yet Released
+## Release 4.0.1 - Not Yet Released
 
-Moqui Framework 3.1.0 is a minor new feature and bug fix release with no changes that are not backward compatible.
+Moqui Framework 4.0.1 is a patch follow-up to 4.0.0. It includes a more
+thorough AI-assisted security review with SECURITY_SURFACE.md documentation
+and two new test suites (Spock and external Python; see SECURITY_TESTS.md).
+
+Please update to this release or backport changes. If backporting, contact a
+Board Member for more information to ensure full coverage.
+
+To help with review of deployments, the SECURITY_SURFACE.md doc consolidates
+and clarifies security details that have been more scattered and less formal.
 
 ### New Features
 
-- Updated Docker Compose files to use more recent recommended configurations, and scripts to use 'docker compose' for
-  the Docker Compose Plugin instead of 'docker-compose' for the old separate package
-- Entity Datasource implementation for Elastic/OpenSearch using the ElasticFacade
-  - supports CrUD operations, filtered finds, and large find result handling with a paginating EntityListIterator
-  - does not currently support view entities as Elastic/OpenSearch do not support any sort of joins; some view entity
-    support may be added for single-member view entities, or perhaps multi-member with nested documents in some way
-  - intended primarily for logging type data with the ArtifactHit as the main test case, which can now be put in the 
-    new `logging` entity group to put ArtifactHit data in Elastic/OpenSearch instead of the transactional database
+- Library updates in `framework/build.gradle` (that file is the full list). Notable:
+  - Groovy 5.0.3 to 5.1.1
+  - Apache Shiro 2.0.6 to 2.2.1 (still 2.x, not 3). Fixes session
+    fixation (CVE-2026-43827) and missing Secure cookie flag (CVE-2026-43828).
+    Moqui already rotates the HTTP session in `loginUser` (`makeNewSession`);
+    Shiro 2.2's extra `changeSessionId()` on login is skipped so the
+    authenticated Subject stays on the session the client cookie names.
+  - jackson-databind 2.20.1 to 2.22.2, including CVE-2026-54514,
+    CVE-2026-54515, CVE-2026-77310, CVE-2026-19032, and CVE-2026-83557
+  - Jetty 12.1.5 to 12.1.12 (EE11 artifacts in lockstep), including gzip
+    inflater leak (CVE-2026-1605), HTTP/1.1 request smuggling (CVE-2026-2332),
+    and Digest auth encoding (CVE-2026-10050)
+  - jsoup 1.21.2 to 1.23.2, including custom-Safelist XSS (CVE-2026-71497)
+    and XML parser resource exhaustion (CVE-2026-75140)
+  - Log4j 2.25.2 to 2.26.1, Freemarker 2.3.35, SnakeYAML 2.7, Commons
+    Codec/IO/Logging/Validator/Collections4, commons-fileupload2 M5, and
+    JUnit 6.1.3
+
+### XML Screen transition authorization
+
+- Added `transition.@authz-action` (`view`, `create`, `update`, `delete`, `all`).
+  Transitions are authorized for that action when they run and when links check
+  whether they are permitted. They are no longer always treated as VIEW.
+  - Default if omitted: a transition-level `service-call` uses that service's
+    authz-action (or verb); `read-only` transitions default to view; other
+    transitions with actions default to update; redirect-only transitions default
+    to view. `read-only` is still about insecure URL parameters, not authz.
+- Reviewed Tools/System transitions so privileged ones set `authz-action`
+  explicitly (`update` or `all`): Service Run, cache clear, entity data export,
+  ElFinder commands, instance start/stop, and similar. A VIEW-only inheritable
+  ArtifactAuthz no longer runs those operations.
+- Groovy Shell WebSocket now also requires AUTHZA_ALL on the Tools app (in
+  addition to the `GROOVY_SHELL_WEB` permission).
+
+### WebSocket handshake credentials
+
+- `UserFacadeImpl.initFromHandshakeRequest` no longer logs anyone in from the
+  upgrade **query string** (`api_key`, `login_key`, `authUsername` /
+  `authPassword`). That matched neither HTTP request init (body/header only, not
+  the query string) nor `SECURITY_SURFACE.md`.
+- The handshake still uses the existing HTTP session, then HTTP Basic and
+  `api_key` / `login_key` **headers**. Callers that put a key on
+  `/groovysh?api_key=` (or `/notws`) must send a header or rely on the session
+  cookie from a prior login.
+
+### Security proof tests
+
+- Added a catalog in `SECURITY_TESTS.md` mapped to OWASP Top 10:2025 and
+  `SECURITY_SURFACE.md`.
+- In-process Spock proofs under `framework/src/test/groovy/Security*.groovy`
+  (run with `./gradlew :framework:test`).
+- HTTP proofs against a running server in `framework/test/` (pytest + requests,
+  not Gradle). Start Moqui, then `pytest`.
+
+### Other web and REST hardening
+
+- Entity Data Snapshot download takes a single path segment and requires update
+  authz (same as delete). Parent-segment names are not found.
+- `/fop` sanitizes `Content-Disposition` filenames and restricts `contentType`
+  to PDF/PostScript.
+- `hasLoggedOut` is applied from the session username on the next request.
+- `POST /rest/login` returns 401 when credentials are not valid (HTML Login is
+  unchanged).
+- Post-login redirects compare absolute URLs to the configured webapp host, not
+  the request `Host` header. With the default empty host, only relative paths
+  are accepted, and the `Location` header is path-only so the container does
+  not rewrite it from `Host`.
+- Service REST authorizes `X-HTTP-Method-Override` using the override method.
+- Generic entity REST update/create/store drops UserAccount password hash
+  fields (`currentPassword`, `resetPassword`, salt, hash type). GET of
+  UserAccount over Service REST and entity REST omits the same fields.
+- Screen JSON responses (`Accept: application/json`) omit password and
+  other credential fields from `currentParameters`.
+- REST schema dumps (`entity.json` / swagger / raml) require the `REST_SCHEMA`
+  permission (seeded on ADMIN). Swagger no longer sets `Access-Control-Allow-Origin: *`.
+- Timestamped system-message HMAC rejects a repeated signature inside the
+  window (atomic `putIfAbsent`).
+- WebSocket endpoint ExecutionContext handling: each upgrade starts with a
+  fresh context on the dispatch thread; handshake auth applies only to that
+  connection.
+- Client IP canonicalization for IPv6 (and IPv4 `:port`); `ipAllowed` uses the
+  same matching for both. Embedded Jetty still reads `X-Forwarded-Proto` but
+  does not take the client address from `X-Forwarded-For`.
+- ElFinder: `component://` and `file:` roots remain browsable; write commands
+  on those roots are refused when `instance_purpose` is production. Directory
+  delete and entry names are cleaned up.
+- Login keys stay hashed values from `getLoginKey()` for the current user.
+  Generic entity REST does not create or list `UserLoginKey`.
+- Auto Screen, Data Edit, Data Import, and `put#EntitySyncData` refuse
+  identity-admin and secret-config entities (UserGroupMember, ArtifactAuthz,
+  UserAuthcFactor, UserPasswordHistory, EmailServer, and similar). UserAccount
+  remains available through Data Edit. System/Security screens are unchanged.
+- DataSnapshot download, delete, import, and upload take a single path segment
+  under `db/snapshot/`.
+- Login redirects reject CR/LF in the path; `email_allowed_hosts` suffix match
+  is DNS-only (IPv4 fragments are exact).
+- A leftover `resetPassword` with no `resetPasswordSetDate` is treated as
+  expired (`password.@email-expire-hours`).
+- `PATCH /rest/s1/moqui/users` identity fields (`disabled`, `username`,
+  `emailAddress`, and similar) require the ADMIN group. `MOQUI_API` ALL can
+  still update display fields. EmailServer host/port/password writes through
+  Service REST also require ADMIN.
+- System/Security: membership in `user_privileged_groups` (default ADMIN,
+  ADMIN_ADV) and grants of `user_sealed_permissions` (tool-gate permissions
+  plus ADMIN_PASSWORD, ElasticRemote, KibanaRemote, REST_SCHEMA) require the
+  caller to already hold that group or permission. Both lists are conf
+  properties. Seed/install is unchanged.
+- `email_allowed_hosts` (empty by default) limits the hosts poll/send may
+  connect to. Recipient filtering remains `EmailServer.allowedToDomains`.
+- `send#SystemMessageRest` signs `SmatHmacSha256` and `SmatHmacSha256Timestamp`.
+  `/rest/sm` returns JSON `{systemMessageIdList:[...]}` so send can store
+  `remoteMessageId`. `SmatNone` is real no-auth ingest (`loginAnonymousIfNoUser`).
+- Data Import remote `location=` (http/https/ftp) is refused when
+  `instance_purpose` is production.
+- Artifact tarpit hit windows use milliseconds (`maxHitsDuration` seconds).
+- WebSocket handshake Origin must be empty, same-origin, or in CORS
+  `allow-origins`.
+- Upload executable check also treats `#!` as executable (ZIP/JAR still allowed).
+- `simplifyRequestParameters` (body-only) decodes query-string names before
+  comparing them to the parameter map.
+- HMAC replay cache is `type="distributed"` (effective when a distributed
+  factory is configured).
+- `XmlAction.checkCondition` ran the condition script twice; it now runs once.
+- System message HMAC signatures (`SmatHmacSha256`, `SmatHmacSha256Timestamp`)
+  are compared in constant time.
+- ElFinder: a target that does not decode or that leaves the resource root is
+  now `errFileNotFound` instead of falling back to the root, and `rm`, `rename`
+  and `put` on the root itself are refused.
+- `ArtifactHit.parameterString` leaves out parameters by case-insensitive name
+  match for passwords, secrets, tokens, credentials, API keys, OTP/auth codes
+  and `sql`, not just names containing lowercase `password`.
+- Entity-auto services with the unimplemented verbs `update-expire`,
+  `delete-expire`, `find` and `find-one` now throw instead of silently doing nothing.
+- `get#EntitySyncData` applies each entity's own `includeFilterList` (before it
+  used the service-level parameter), which changes which records sync.
+- `SimpleEtl.addConfiguration` transformers now run (the copied configuration
+  was not marked as having transformers).
+- `Header.html.ftl` (webroot) emits a script or style sheet once when both the
+  theme and the screen name it.
+
+## Release 4.0.0 - 27 Feb 2026
+
+Moqui framework v4.0.0 is a major new release with massive changes some of which
+are breaking changes. All users are advised to upgrade to benefit from all the
+new features, security fixes, upgrades, performance improvements and so on.
+
+### Major Changes
+
+#### Java Upgrade to Version 21 (Incompatible Change)
+
+Moqui Framework now requires Java 21. This provides improved performance,
+long-term support, and access to modern JVM features, while removing legacy
+APIs. All custom code and components must be validated against Java 21 to ensure
+compatibility.
+
+As part of this work:
+
+- Remove deprecated finalize methods no longer applicable in JDK21.
+- Lots of code improvements to comply with JDK21.
+
+#### Groovy upgrade to version 5 (Incompatible Change)
+
+Groovy 5 in combination with newer JDK21 is more strict in @CompileStatic. There
+were illegal bytecodes being generated, and it has to do with accessing fields
+from inner classes.
+
+Another change is that Groovysh is removed. Therefore, the terminal interface
+was rewritten from scratch using a different architecture based on
+`groovy.lang.GroovyShell`. This led to both Screen changes (in runtime) and
+backend changes.
+
+#### Change EntityValue API (Breaking Change)
+
+Change `EntityValue.getEntityName()` to `EntityValue.resolveEntityName()` and
+`EntityValue.getEntityNamePretty()` to `EntityValue.resolveEntityNamePretty()`.
+
+Groovy 4+ introduced a change in the way property to method mapping happens as
+[documented](https://groovy-lang.org/style-guide.html#_getters_and_setters).
+
+This introduced a bug that occurs when querying an entity that has a field named
+`entityName`. The bug occurs because the query returns an object of type
+`org.moqui.entity.EntityValue`. The problem is that the EntityValue class has a
+method called getEntityName() and as per the groovy 4+ behavior this function is
+called when trying to access a field named `entityName`. Sample code:
+
+```
+def someMember = ec.entity
+    .find('moqui.entity.view.DbViewEntityMember')
+    .condition(...)
+    .one()
+someMember.entityName // BUG returns .getEntityName(), not .get('entityName')
+```
+
+#### Upgrade to Jetty version 12.1 and EE 11
+
+This is a major migration. It bumps jetty to version 12.1 and also servlet
+related packages (websocket, webapp, proxy) to jakarta EE 11.
+
+The upgrade broke the existing custom moqui class loaders, and required
+significant refactoring of class loaders and webapp structure (e.g.
+WebAppContext, Session Handling, etc ...)
+
+Impact on developers:
+
+Any custom work for jetty should be upgraded to the new versions compatible with
+jetty 12.1 and jakarta EE 11
+
+#### Upgrade all javax libraries to jakarta
+
+All libraries including commons-fileupload, xml.bind-api, activation, mail,
+websocket, servlets (6.1), and others are all migrated to their jakarta
+equivalents. As part of this exercise, many deprecated, old or irrelevant / not
+used dependencies were removed. This change required refactoring critical moqui
+facades and core API to comply with the switch to Jakarta.
+
+Any custom work for older javax should be upgraded where applicable to use the
+jakarta equivalent libraries.
+
+#### Integration with the New Bitronix Fork (Incompatible Change)
+
+Moqui Framework now depends on the actively maintained Bitronix fork at:
+https://github.com/moqui/bitronix
+
+The current integrated version is 4.0.0-BETA1, with stabilization ongoing.
+
+This fork includes:
+
+- Major modernization and cleanup
+- Jakarta namespace migration
+- JMS namespace migration
+- Important bug fixes and stability improvements
+- Legacy Bitronix artifacts are no longer supported.
+- Deployments must remove old Bitronix dependencies.
+
+#### Migration From javax.transaction to jakarta.transaction (BREAKING CHANGE)
+
+Moqui has migrated all transaction-related imports and internal APIs from
+javax.transaction.* to jakarta.transaction.*, following changes in the new
+Bitronix fork.
+
+Impact on developers:
+
+- Any code referencing javax.transaction.* must update imports to
+  jakarta.transaction.*.
+- Affects transaction facade usage, user transactions, and service-layer
+  transaction management.
+- If using custom transaction API, then compilation failures should be expected
+  until imports are updated. This does not impact projects that are purely
+  depending on moqui facades without accessing the underlying APIs
+
+This aligns Moqui with the Jakarta EE namespace changes and the newer Bitronix
+transaction manager.
+
+#### Upgrade Infrastructure
+
+- Postgres to version 18.1
+- MySQL to version 9.5
+- Remove docker compose "version" obsolete key
+- Upgrade opensearch to 3.4.0
+- Upgrade java in docker to eclipse-temurin:21
+- Switch jwilder/nginx-proxy to nginxproxy/nginx-proxy
+
+These upgrades require careful planning when migrating to moqui V4. It is
+recommended to delete elastic / open search and reindex, and to switch
+from elasticsearch to opensearch. Also ensure an upgrade path for your chosen
+database.
+
+Also, in newer versions of docker, the "version" key is obsolete, so ensure
+updating installed docker so that it works without the "version" setting.
+
+#### Gradle Wrapper Updated to 9.2 (BREAKING CHANGE)
+
+The framework now builds using Gradle 9.2, bringing:
+
+- Faster builds
+- Stricter validation and deprecation cleanup
+
+Changes included:
+- Refactored property assignments and function calls to satisfy newer Gradle immutability rules.
+- Replaced deprecated exec {} blocks with Groovy execute() usage (Windows support still being refined).
+- Updated and corrected dependency declarations, including replacing deprecated modules and fixing invalid version strings.
+- Numerous misc. updates required by Gradle 9.x API changes.
+- Unified dependencyUpdates settings
+
+This upgrade required significant modifications to component build scripts.
+
+Given the upgrade to gradle, Java and bitronix, the following community components were upgraded to comply with new requirements:
+- HiveMind
+- PopCommerce
+- PopRestStore
+- example
+- mantle-braintree
+- mantle-usl
+- moqui-camel
+- moqui-cups
+- moqui-fop
+- moqui-hazelcast
+- moqui-image
+- moqui-orientdb
+- moqui-poi
+- moqui-runtime
+- moqui-sftp
+- moqui-sso
+- moqui-wikitext
+- start
+
+### New Features
+
+- Upgrade groovy to version 5
+- Upgrade to JDK21 by default
+- Upgrade to Apache Shiro 2, no longer using INI factory, but rather INI environment classes
+- Upgrade to jetty 2.1 and jakarta EE 11
+- Upgrade docker infrastructure including opensearch, mysql, postgres to latest
+- Upgrade all dependencies to their latest versions
+- Switch from Thread.getId() to Thread.threadId() to work on both virtual and platform threads
+
+## Release 3.9.9 - 25 Feb 2026
+
+Moqui Framework 3.9.9 is a minor new feature and bug fix release, but mostly a maintenance release for the Moqui Framework 
+4.0.0 release series.
+
+For a complete list see the commit log:
+
+https://github.com/moqui/moqui-framework/compare/v3.0.0...v3.9.9
+
+## Release 3.1.0 - Canceled release
 
 ## Release 3.0.0 - 31 May 2022
 
@@ -991,4 +1315,3 @@ Gradle tasks.
   screen; see BonitaSoft.com Open Source BPM for similar concept; generally
   workflow without requiring implementation of an entire app once the
   workflow itself is defined
-

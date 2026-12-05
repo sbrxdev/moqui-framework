@@ -13,14 +13,15 @@
  */
 package org.moqui.impl.context
 
-import com.fasterxml.jackson.core.io.JsonStringEncoder
-import com.fasterxml.jackson.databind.JsonNode
 import groovy.transform.CompileStatic
 
-import org.apache.commons.fileupload.FileItem
-import org.apache.commons.fileupload.FileItemFactory
-import org.apache.commons.fileupload.disk.DiskFileItemFactory
-import org.apache.commons.fileupload.servlet.ServletFileUpload
+import com.fasterxml.jackson.core.io.JsonStringEncoder
+import com.fasterxml.jackson.databind.JsonNode
+
+import org.apache.commons.fileupload2.core.DiskFileItemFactory
+import org.apache.commons.fileupload2.core.FileItem
+import org.apache.commons.fileupload2.core.FileItemFactory
+import org.apache.commons.fileupload2.jakarta.servlet6.JakartaServletFileUpload
 import org.apache.commons.io.IOUtils
 import org.apache.commons.io.output.StringBuilderWriter
 import org.moqui.context.*
@@ -28,27 +29,31 @@ import org.moqui.context.MessageFacade.MessageInfo
 import org.moqui.entity.EntityNotFoundException
 import org.moqui.entity.EntityValue
 import org.moqui.entity.EntityValueNotFoundException
-import org.moqui.impl.util.SimpleSigner
-import org.moqui.util.MNode
-import org.moqui.util.WebUtilities
 import org.moqui.impl.context.ExecutionContextFactoryImpl.WebappInfo
 import org.moqui.impl.screen.ScreenDefinition
 import org.moqui.impl.screen.ScreenUrlInfo
 import org.moqui.impl.service.RestApi
 import org.moqui.impl.service.ServiceJsonRpcDispatcher
-import org.moqui.util.ContextStack
+import org.moqui.impl.util.SimpleSigner
 import org.moqui.resource.ResourceReference
+import org.moqui.util.ContextStack
+import org.moqui.util.MNode
 import org.moqui.util.ObjectUtilities
 import org.moqui.util.StringUtilities
+import org.moqui.util.WebUtilities
+
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
-import javax.servlet.ServletContext
-import javax.servlet.http.HttpServletRequest
-import javax.servlet.http.HttpServletResponse
-import javax.servlet.http.HttpSession
+import jakarta.servlet.ServletContext
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+import jakarta.servlet.http.HttpSession
+
+import java.nio.charset.StandardCharsets
+import java.sql.Timestamp
+
+import javax.cache.Cache
 
 /** This class is a facade to easily get information from and about the web context. */
 @CompileStatic
@@ -92,6 +97,8 @@ class WebFacadeImpl implements WebFacade {
 
         MNode webappNode = eci.ecfi.getWebappNode(webappMoquiName)
         boolean uploadExecutableAllow = "true".equals(webappNode.attribute("upload-executable-allow"))
+        WebappInfo wi = eci.ecfi.getWebappInfo(webappMoquiName)
+        if (wi != null && wi.httpHost) request.setAttribute("moqui.webapp.httpHost", wi.httpHost)
 
         // NOTE: the Visit is not setup here but rather in the MoquiSessionListener (for init and destroy)
         // don't set 'ec' in request attributes, not serializable: request.setAttribute("ec", eci)
@@ -150,11 +157,11 @@ class WebFacadeImpl implements WebFacade {
                     // logger.warn("=========== Got JSON HTTP request body: ${jsonParameters}")
                 }
             }
-        } else if (ServletFileUpload.isMultipartContent(request)) {
+        } else if (JakartaServletFileUpload.isMultipartContent(request)) {
             // if this is a multi-part request, get the data for it
             multiPartParameters = new HashMap()
             FileItemFactory factory = makeDiskFileItemFactory()
-            ServletFileUpload upload = new ServletFileUpload(factory)
+            JakartaServletFileUpload upload = new JakartaServletFileUpload(factory)
 
             List<FileItem> items = (List<FileItem>) upload.parseRequest(request)
             List<FileItem> fileUploadList = []
@@ -162,7 +169,7 @@ class WebFacadeImpl implements WebFacade {
 
             for (FileItem item in items) {
                 if (item.isFormField()) {
-                    addValueToMultipartParameterMap(item.getFieldName(), item.getString("UTF-8"))
+                    addValueToMultipartParameterMap(item.getFieldName(), item.getString(StandardCharsets.UTF_8))
                 } else {
                     if (!uploadExecutableAllow) {
                         if (WebUtilities.isExecutable(item)) {
@@ -851,6 +858,10 @@ class WebFacadeImpl implements WebFacade {
     }
 
     void sendQzSignedResponse(String message) {
+        if (!eci.userFacade.userId) {
+            sendError(HttpServletResponse.SC_UNAUTHORIZED, "Authentication required", null)
+            return
+        }
         try {
             String signature = qzSigner.sign(message)
             response.setContentType("text/plain")
@@ -1199,12 +1210,9 @@ class WebFacadeImpl implements WebFacade {
                     return
                 }
 
-                Mac hmac = Mac.getInstance("HmacSHA256")
-                hmac.init(new SecretKeySpec(sharedSecret.getBytes("UTF-8"), "HmacSHA256"))
-                // NOTE: if this fails try with "ISO-8859-1"
-                String signature = Base64.encoder.encodeToString(hmac.doFinal(messageText.getBytes("UTF-8")))
+                String signature = WebUtilities.hmacSha256Base64(sharedSecret, messageText)
 
-                if (headerValue != signature) {
+                if (!java.security.MessageDigest.isEqual(headerValue.getBytes(StandardCharsets.UTF_8), signature.getBytes(StandardCharsets.UTF_8))) {
                     logger.warn("System message receive HMAC verify header value ${headerValue} calculated ${signature} did not match for remote ${systemMessageRemoteId}")
                     response.sendError(HttpServletResponse.SC_FORBIDDEN, "HMAC verify failed for remote system ${systemMessageRemoteId}")
                     return
@@ -1212,7 +1220,74 @@ class WebFacadeImpl implements WebFacade {
 
                 // login anonymous if not logged in
                 eci.userFacade.loginAnonymousIfNoUser()
-            } else if (!"SmatNone".equals(messageAuthEnumId)) {
+            } else if ("SmatHmacSha256Timestamp".equals(messageAuthEnumId)) {
+                // validate HMAC value from authHeaderName HTTP header using sharedSecret and messageText
+                String authHeaderName = (String) systemMessageRemote.authHeaderName
+                String sharedSecret = (String) systemMessageRemote.sharedSecret
+
+                String headerValue = request.getHeader(authHeaderName)
+                if (!headerValue) {
+                    logger.warn("System message receive HMAC verify no header ${authHeaderName} value found, for remote ${systemMessageRemoteId}")
+                    response.sendError(HttpServletResponse.SC_FORBIDDEN, "No HMAC header ${authHeaderName} found for remote system ${systemMessageRemoteId}")
+                    return
+                }
+
+                // This assumes a header format like
+                // Example-Signature-Header:
+                //t=1492774577,
+                //v1=5257a869e7ecebeda32affa62cdca3fa51cad7e77a0e56ff536d0ce8e108d8bd
+                // We’ve added newlines for clarity, but a realExample-Signature-Header is on a single line.
+                String timestamp = null;
+                String incomingSignature = null;
+                String[] headerValueList = headerValue.split(",") // split on comma
+                for (String headerValueItem : headerValueList) {
+                    String key = headerValueItem.split("=")[0].trim()
+                    if ("t".equals(key))
+                        timestamp = headerValueItem.split("=")[1].trim()
+                    else if ("v1".equals(key))
+                        incomingSignature = headerValueItem.split("=")[1].trim()
+                }
+
+                // This also assumes that the signature is generated from the following concatenated strings:
+                // Timestamp in the header
+                // The character .
+                // The text body of the request
+                String signature = WebUtilities.hmacSha256Hex(sharedSecret, timestamp + "." + messageText)
+
+                if (incomingSignature == null || !java.security.MessageDigest.isEqual(incomingSignature.getBytes(StandardCharsets.UTF_8), signature.getBytes(StandardCharsets.UTF_8))) {
+                    logger.warn("System message receive HMAC verify header value ${incomingSignature} calculated ${signature} did not match for remote ${systemMessageRemoteId}")
+                    response.sendError(HttpServletResponse.SC_FORBIDDEN, "HMAC verify failed for remote system ${systemMessageRemoteId}")
+                    return
+                }
+
+                Timestamp incomingTimestamp = new Timestamp(Long.parseLong(timestamp) * 1000)
+
+                // Add 10 seconds to now timestamp to allow for clock skew (10 seconds = 10000 milliseconds = 10*1000)
+                Timestamp nowTimestamp = new Timestamp(eci.user.nowTimestamp.getTime() + 10000)
+                // If timestamp was not sent in past 5 minutes, reject message (5 minutes = 300000 milliseconds = 5*60*1000)
+                Timestamp beforeTimestamp = new Timestamp(nowTimestamp.getTime() - 300000)
+                if (!incomingTimestamp.before(nowTimestamp) || !incomingTimestamp.after(beforeTimestamp) ){
+                    logger.warn("System message receive HMAC invalid incoming timestamp where before timestamp ${beforeTimestamp} < incoming timestamp ${incomingTimestamp} < now timestamp ${nowTimestamp}" )
+                    response.sendError(HttpServletResponse.SC_FORBIDDEN, "HMAC timestamp verification failed")
+                    return
+                }
+
+                String replayKey = systemMessageRemoteId + ":" + timestamp + ":" + incomingSignature
+                Cache replayCache = eci.cacheFacade.getCache("moqui.security.hmac.replay")
+                if (!replayCache.putIfAbsent(replayKey, Boolean.TRUE)) {
+                    logger.warn("System message receive HMAC replay for remote ${systemMessageRemoteId}")
+                    response.sendError(HttpServletResponse.SC_FORBIDDEN, "HMAC replay rejected")
+                    return
+                }
+
+                // login anonymous if not logged in
+                eci.userFacade.loginAnonymousIfNoUser()
+            } else if ("SmatNone".equals(messageAuthEnumId)) {
+                // Explicit no-auth remote. Operators who set this have chosen unauthenticated ingest
+                // (HMAC is the signed alternative). Same anonymous login as the HMAC paths so
+                // receive#IncomingSystemMessage (authenticate=true) can run.
+                eci.userFacade.loginAnonymousIfNoUser()
+            } else {
                 logger.error("Got system message for remote ${systemMessageRemoteId} with unsupported messageAuthEnumId ${messageAuthEnumId}, returning error")
                 response.sendError(HttpServletResponse.SC_BAD_REQUEST, "Remote system ${systemMessageRemoteId} auth configuration not valid")
                 return
@@ -1229,9 +1304,8 @@ class WebFacadeImpl implements WebFacade {
              }
 
             // technically SC_ACCEPTED (202) is more accurate, OK (200) more common
-            response.setStatus(HttpServletResponse.SC_OK)
-
-            // TODO: consider returning response with systemMessageIdList in JSON or XML based on Accept header
+            List idList = (List) result?.systemMessageIdList
+            sendJsonResponse([systemMessageIdList: idList ?: []])
         } catch (Throwable t) {
             logger.error("Error handling system message type ${systemMessageTypeId} remote ${systemMessageRemoteId} remote msg ${remoteMessageId}", t)
             response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "Error receiving message: ${t.toString()}")
@@ -1322,23 +1396,26 @@ class WebFacadeImpl implements WebFacade {
         response.setHeader("Content-Disposition", "inline")
         OutputStream os = response.outputStream
         try { os.write(trackingPng) } finally { os.close() }
-        // mark the message viewed
+        // mark the message viewed (unauthenticated by design; id is the capability)
         try {
-            String emailMessageId = (String) eci.contextStack.get("emailMessageId")
-            if (emailMessageId != null && !emailMessageId.isEmpty()) {
-                int dotIndex = emailMessageId.indexOf(".")
-                if (dotIndex > 0) emailMessageId = emailMessageId.substring(0, dotIndex)
-                EntityValue emailMessage = eci.entity.find("moqui.basic.email.EmailMessage").condition("emailMessageId", emailMessageId)
-                        .disableAuthz().one()
-                if (emailMessage == null) {
-                    logger.warn("Tried to mark EmailMessage ${emailMessageId} viewed but not found")
-                } else if (!"ES_VIEWED".equals(emailMessage.statusId)) {
-                    eci.service.sync().name("update#moqui.basic.email.EmailMessage").parameter("emailMessageId", emailMessageId)
-                            .parameter("statusId", "ES_VIEWED").parameter("receivedDate", eci.user.nowTimestamp).disableAuthz().call()
-                }
-            }
+            markEmailMessageViewed(eci, (String) eci.contextStack.get("emailMessageId"))
         } catch (Throwable t) {
             logger.error("Error marking EmailMessage viewed", t)
+        }
+    }
+
+    /** Unauthenticated tracking-pixel side effect. Public for proofs; not an HTTP entry point. */
+    static void markEmailMessageViewed(ExecutionContextImpl eci, String emailMessageId) {
+        if (emailMessageId == null || emailMessageId.isEmpty()) return
+        int dotIndex = emailMessageId.indexOf(".")
+        if (dotIndex > 0) emailMessageId = emailMessageId.substring(0, dotIndex)
+        EntityValue emailMessage = eci.entity.find("moqui.basic.email.EmailMessage").condition("emailMessageId", emailMessageId)
+                .disableAuthz().one()
+        if (emailMessage == null) {
+            logger.warn("Tried to mark EmailMessage ${emailMessageId} viewed but not found")
+        } else if (!"ES_VIEWED".equals(emailMessage.statusId)) {
+            eci.service.sync().name("update#moqui.basic.email.EmailMessage").parameter("emailMessageId", emailMessageId)
+                    .parameter("statusId", "ES_VIEWED").parameter("receivedDate", eci.user.nowTimestamp).disableAuthz().call()
         }
     }
 
@@ -1346,9 +1423,10 @@ class WebFacadeImpl implements WebFacade {
         // NOTE: consider keeping this factory somewhere to be more efficient, if it even makes a difference...
         File repository = new File(eci.ecfi.runtimePath + "/tmp")
         if (!repository.exists()) repository.mkdir()
-
-        DiskFileItemFactory factory = new DiskFileItemFactory(DiskFileItemFactory.DEFAULT_SIZE_THRESHOLD, repository)
-
+        DiskFileItemFactory factory = DiskFileItemFactory.builder()
+                .setPath(repository.toPath())
+                .setBufferSize(DiskFileItemFactory.DEFAULT_THRESHOLD)
+                .get()
         // TODO: this was causing files to get deleted before the upload was streamed... need to figure out something else
         //FileCleaningTracker fileCleaningTracker = FileCleanerCleanup.getFileCleaningTracker(request.getServletContext())
         //factory.setFileCleaningTracker(fileCleaningTracker)

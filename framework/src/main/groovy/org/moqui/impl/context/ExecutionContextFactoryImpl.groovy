@@ -20,8 +20,9 @@ import org.apache.logging.log4j.core.LoggerContext
 import org.apache.shiro.SecurityUtils
 import org.apache.shiro.authc.credential.CredentialsMatcher
 import org.apache.shiro.authc.credential.HashedCredentialsMatcher
-import org.apache.shiro.config.IniSecurityManagerFactory
 import org.apache.shiro.crypto.hash.SimpleHash
+import org.apache.shiro.env.BasicIniEnvironment
+import org.apache.shiro.mgt.SecurityManager
 import org.codehaus.groovy.control.CompilationUnit
 import org.codehaus.groovy.control.CompilerConfiguration
 import org.codehaus.groovy.tools.GroovyClass
@@ -57,11 +58,12 @@ import org.moqui.util.SystemBinding
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
+import jakarta.servlet.ServletContext
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+
 import javax.annotation.Nonnull
-import javax.servlet.ServletContext
-import javax.servlet.http.HttpServletRequest
-import javax.servlet.http.HttpServletResponse
-import javax.websocket.server.ServerContainer
+import jakarta.websocket.server.ServerContainer
 import java.lang.management.ManagementFactory
 import java.math.RoundingMode
 import java.sql.Timestamp
@@ -123,10 +125,10 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     final ConcurrentLinkedQueue<ArtifactHitInfo> deferredHitInfoQueue = new ConcurrentLinkedQueue<ArtifactHitInfo>()
 
     /** The SecurityManager for Apache Shiro */
-    protected org.apache.shiro.mgt.SecurityManager internalSecurityManager
+    protected SecurityManager internalSecurityManager
     /** The ServletContext, if Moqui was initialized in a webapp (generally through MoquiContextListener) */
     protected ServletContext internalServletContext = null
-    /** The WebSocket ServerContainer, if found in 'javax.websocket.server.ServerContainer' ServletContext attribute */
+    /** The WebSocket ServerContainer, if found in 'jakarta.websocket.server.ServerContainer' ServletContext attribute */
     protected ServerContainer internalServerContainer = null
 
     /** Notification Message Topic (for distributed notifications) */
@@ -699,70 +701,112 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
         logger.info("Initialized ClassLoaders in ${System.currentTimeMillis() - startTime}ms")
     }
 
-    /** Called from MoquiContextListener.contextInitialized after ECFI init */
     @Override boolean checkEmptyDb() {
+        /* NOTE: Called from Moqui.dynamicInit() after ECFI init (which is also called from MoquiContextListener.contextInitialized()) */
         MNode toolsNode = confXmlRoot.first("tools")
         toolsNode.setSystemExpandAttributes(true)
+
+        boolean needsRestartEcfi = false
+        boolean emptyDbLoadRan = false
+
+        // if empty-db-load has a value and is not 'none' then load those
         String emptyDbLoad = toolsNode.attribute("empty-db-load")
-        if (!emptyDbLoad || emptyDbLoad == 'none') return false
+        if (emptyDbLoad && emptyDbLoad != 'none') {
+            long enumCount = getEntity().find("moqui.basic.Enumeration").disableAuthz().count()
+            if (enumCount == 0) {
+                logger.info("Found ${enumCount} Enumeration records, loading empty-db-load data types (${emptyDbLoad})")
 
-        long enumCount = getEntity().find("moqui.basic.Enumeration").disableAuthz().count()
-        if (enumCount == 0) {
-            logger.info("Found ${enumCount} Enumeration records, loading empty-db-load data types (${emptyDbLoad})")
-
-            ExecutionContext ec = getExecutionContext()
-            try {
-                ec.getArtifactExecution().disableAuthz()
-                ec.getArtifactExecution().push("loadData", ArtifactExecutionInfo.AT_OTHER, ArtifactExecutionInfo.AUTHZA_ALL, false)
-                ec.getArtifactExecution().setAnonymousAuthorizedAll()
-                ec.getUser().loginAnonymousIfNoUser()
-
-                EntityDataLoader edl = ec.getEntity().makeDataLoader()
-                if (emptyDbLoad != 'all') edl.dataTypes(new HashSet(emptyDbLoad.split(",") as List))
-
-                try {
-                    long startTime = System.currentTimeMillis()
-                    long records = edl.load()
-
-                    logger.info("Loaded [${records}] records (with types: ${emptyDbLoad}) in ${(System.currentTimeMillis() - startTime)/1000} seconds.")
-                } catch (Throwable t) {
-                    logger.error("Error loading empty DB data (with types: ${emptyDbLoad})", t)
-                }
-
-            } finally {
-                ec.destroy()
-            }
-            return true
-        } else {
-            logger.info("Found ${enumCount} Enumeration records, NOT loading empty-db-load data types (${emptyDbLoad})")
-            // if this instance_purpose is test load type 'test' data
-            if ("test".equals(System.getProperty("instance_purpose"))) {
-                logger.warn("Loading 'test' type data (instance_purpose=test)")
                 ExecutionContext ec = getExecutionContext()
                 try {
                     ec.getArtifactExecution().disableAuthz()
-                    ec.getArtifactExecution().push("loadData", ArtifactExecutionInfo.AT_OTHER, ArtifactExecutionInfo.AUTHZA_ALL, false)
+                    ec.getArtifactExecution().push("loadDataEmptyDb", ArtifactExecutionInfo.AT_OTHER, ArtifactExecutionInfo.AUTHZA_ALL, false)
                     ec.getArtifactExecution().setAnonymousAuthorizedAll()
                     ec.getUser().loginAnonymousIfNoUser()
 
                     EntityDataLoader edl = ec.getEntity().makeDataLoader()
-                    edl.dataTypes(new HashSet(['test']))
+                    if (emptyDbLoad != 'all') edl.dataTypes(new HashSet(emptyDbLoad.split(",") as List))
 
                     try {
                         long startTime = System.currentTimeMillis()
                         long records = edl.load()
 
-                        logger.info("Loaded [${records}] records (with type test) in ${(System.currentTimeMillis() - startTime)/1000} seconds.")
+                        logger.info("Loaded [${records}] records (with types from empty-db-load: ${emptyDbLoad}) in ${(System.currentTimeMillis() - startTime)/1000} seconds.")
                     } catch (Throwable t) {
-                        logger.error("Error loading empty DB data (with type test)", t)
+                        logger.error("Error loading empty DB data (with types: ${emptyDbLoad})", t)
                     }
 
                 } finally {
                     ec.destroy()
                 }
+
+                needsRestartEcfi = true
+                emptyDbLoadRan = true
+            } else {
+                logger.info("Found ${enumCount} Enumeration records, NOT loading empty-db-load data types (${emptyDbLoad})")
             }
-            return false
         }
+
+        // if on-start-load-types has a value and is not 'none' then load those
+        String onStartLoadTypes = toolsNode.attribute("on-start-load-types")
+        String onStartLoadComponents = toolsNode.attribute("on-start-load-components")
+        if (!emptyDbLoadRan && onStartLoadTypes && onStartLoadTypes != 'none') {
+            logger.info("Loading on-start-load-types data types [${onStartLoadTypes}] and components [${onStartLoadComponents ?: 'all'}]")
+
+            ExecutionContext ec = getExecutionContext()
+            try {
+                ec.getArtifactExecution().disableAuthz()
+                ec.getArtifactExecution().push("loadDataOnStart", ArtifactExecutionInfo.AT_OTHER, ArtifactExecutionInfo.AUTHZA_ALL, false)
+                ec.getArtifactExecution().setAnonymousAuthorizedAll()
+                ec.getUser().loginAnonymousIfNoUser()
+
+                EntityDataLoader edl = ec.getEntity().makeDataLoader()
+                if (onStartLoadTypes != 'all') edl.dataTypes(new HashSet(onStartLoadTypes.split(",") as List))
+                if (onStartLoadComponents && onStartLoadComponents != 'all') edl.componentNameList(onStartLoadComponents.split(",") as List)
+
+                try {
+                    long startTime = System.currentTimeMillis()
+                    long records = edl.load()
+
+                    logger.info("Loaded [${records}] records (with types from on-start-load-types: [${onStartLoadTypes}] components: [${onStartLoadComponents ?: 'all'}]) in ${(System.currentTimeMillis() - startTime)/1000} seconds.")
+                } catch (Throwable t) {
+                    logger.error("Error loading on-start DB data (with types: [${onStartLoadTypes}] components: [${onStartLoadComponents ?: 'all'}])", t)
+                }
+
+            } finally {
+                ec.destroy()
+            }
+
+            needsRestartEcfi = true
+        }
+
+        // if this instance_purpose is test load type 'test' data
+        if ("test".equals(System.getProperty("instance_purpose"))) {
+            logger.warn("Loading 'test' type data (because instance_purpose=test)")
+            ExecutionContext ec = getExecutionContext()
+            try {
+                ec.getArtifactExecution().disableAuthz()
+                ec.getArtifactExecution().push("loadDataTest", ArtifactExecutionInfo.AT_OTHER, ArtifactExecutionInfo.AUTHZA_ALL, false)
+                ec.getArtifactExecution().setAnonymousAuthorizedAll()
+                ec.getUser().loginAnonymousIfNoUser()
+
+                EntityDataLoader edl = ec.getEntity().makeDataLoader()
+                edl.dataTypes(new HashSet(['test']))
+
+                try {
+                    long startTime = System.currentTimeMillis()
+                    long records = edl.load()
+
+                    logger.info("Loaded [${records}] records (with type test) in ${(System.currentTimeMillis() - startTime)/1000} seconds.")
+                } catch (Throwable t) {
+                    logger.error("Error loading empty DB data (with type test)", t)
+                }
+
+            } finally {
+                ec.destroy()
+            }
+        }
+
+        return needsRestartEcfi
     }
 
     @Override void destroy() {
@@ -860,18 +904,6 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     }
     @Override boolean isDestroyed() { return destroyed }
 
-    @Override void finalize() throws Throwable {
-        try {
-            if (!this.destroyed) {
-                this.destroy()
-                logger.warn("ExecutionContextFactoryImpl not destroyed, caught in finalize.")
-            }
-        } catch (Exception e) {
-            logger.warn("Error in destroy, called in finalize of ExecutionContextFactoryImpl", e)
-        }
-        super.finalize()
-    }
-
     /** Trigger ECF destroy and re-init in another thread, after short wait */
     void triggerDynamicReInit() {
         Thread.start("EcfiReInit", {
@@ -924,16 +956,13 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     }
     NotificationWebSocketListener getNotificationWebSocketListener() { return notificationWebSocketListener }
 
-    org.apache.shiro.mgt.SecurityManager getSecurityManager() {
-        if (internalSecurityManager != null) return internalSecurityManager
-
+    SecurityManager getSecurityManager() {
+        if (internalSecurityManager != null) { return internalSecurityManager }
         // init Apache Shiro; NOTE: init must be done here so that ecfi will be fully initialized and in the static context
-        org.apache.shiro.util.Factory<org.apache.shiro.mgt.SecurityManager> factory =
-                new IniSecurityManagerFactory("classpath:shiro.ini")
-        internalSecurityManager = factory.getInstance()
+        BasicIniEnvironment env = new BasicIniEnvironment("classpath:shiro.ini");
+        internalSecurityManager = env.getSecurityManager()
         // NOTE: setting this statically just in case something uses it, but for Moqui we'll be getting the SecurityManager from the ecfi
         SecurityUtils.setSecurityManager(internalSecurityManager)
-
         return internalSecurityManager
     }
     CredentialsMatcher getCredentialsMatcher(String hashType, boolean isBase64) {
@@ -956,7 +985,7 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     // NOTE: used in UserServices.xml
     String getSimpleHash(String source, String salt) { return getSimpleHash(source, salt, getPasswordHashType(), false) }
     String getSimpleHash(String source, String salt, String hashType, boolean isBase64) {
-        SimpleHash simple = new SimpleHash(hashType ?: getPasswordHashType(), source, salt)
+        SimpleHash simple = new SimpleHash(hashType ?: getPasswordHashType(), source, salt ?: '')
         return isBase64 ? simple.toBase64() : simple.toHex()
     }
 
@@ -1078,7 +1107,7 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     @Override @Nonnull ServerContainer getServerContainer() { internalServerContainer }
     @Override void initServletContext(ServletContext sc) {
         internalServletContext = sc
-        internalServerContainer = (ServerContainer) sc.getAttribute("javax.websocket.server.ServerContainer")
+        internalServerContainer = (ServerContainer) sc.getAttribute("jakarta.websocket.server.ServerContainer")
     }
 
 
@@ -1271,6 +1300,7 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     }
 
     static class ComponentInfo {
+        protected final static Logger logger = LoggerFactory.getLogger(ComponentInfo.class)
         ExecutionContextFactoryImpl ecfi
         String name, location, version
         Map versionMap = null
@@ -1301,22 +1331,34 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
                     // NOTE: could use getPath() instead of toExternalForm().substring(5) for file specific URLs, will work on Windows?
                     String zipPath = zipRr.getUrl().toExternalForm().substring(5)
                     File zipFile = new File(zipPath)
-                    String targetDirLocation = zipFile.getParent()
-                    logger.info("Expanding component archive ${zipRr.getFileName()} to ${targetDirLocation}")
+                    File targetDir = zipFile.getParentFile()
+                    String targetDirCanonical = targetDir.getCanonicalPath()
+                    logger.info("Expanding component archive ${zipRr.getFileName()} to ${targetDirCanonical}")
 
                     ZipInputStream zipIn = new ZipInputStream(zipRr.openStream())
                     try {
                         ZipEntry entry = zipIn.getNextEntry()
                         // iterates over entries in the zip file
                         while (entry != null) {
-                            ResourceReference entryRr = getResourceReference(targetDirLocation + '/' + entry.getName())
-                            String filePath = entryRr.getUrl().toExternalForm().substring(5)
+                            // guard against Zip Slip (entry names with .. or absolute paths)
+                            File destFile = new File(targetDir, entry.getName())
+                            String destCanonical = destFile.getCanonicalPath()
+                            if (!destCanonical.equals(targetDirCanonical) &&
+                                    !destCanonical.startsWith(targetDirCanonical + File.separator)) {
+                                throw new IllegalArgumentException(
+                                        "Zip entry '${entry.getName()}' in ${zipRr.getFileName()} would extract outside target directory ${targetDirCanonical}")
+                            }
                             if (entry.isDirectory()) {
-                                File dir = new File(filePath)
-                                dir.mkdir()
+                                destFile.mkdirs()
                             } else {
-                                OutputStream os = new FileOutputStream(filePath)
-                                ObjectUtilities.copyStream(zipIn, os)
+                                File parent = destFile.getParentFile()
+                                if (parent != null && !parent.exists()) parent.mkdirs()
+                                OutputStream os = new FileOutputStream(destFile)
+                                try {
+                                    ObjectUtilities.copyStream(zipIn, os)
+                                } finally {
+                                    os.close()
+                                }
                             }
                             zipIn.closeEntry()
                             entry = zipIn.getNextEntry()
@@ -1471,6 +1513,7 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     }
 
     static class DeferredHitInfoFlush implements Runnable {
+        protected final static Logger logger = LoggerFactory.getLogger(DeferredHitInfoFlush.class)
         // max creates per chunk, one transaction per chunk (unless error)
         final static int maxCreates = 1000
         final ExecutionContextFactoryImpl ecfi
@@ -1758,6 +1801,7 @@ class ExecutionContextFactoryImpl implements ExecutionContextFactory {
     }
 
     static class WebappInfo {
+        protected final static Logger logger = LoggerFactory.getLogger(WebappInfo.class)
         String webappName
         MNode webappNode
         XmlAction firstHitInVisitActions = null

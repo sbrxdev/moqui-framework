@@ -38,8 +38,8 @@ import org.moqui.util.ObjectUtilities;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.transaction.Synchronization;
-import javax.transaction.Transaction;
+import jakarta.transaction.Synchronization;
+import jakarta.transaction.Transaction;
 import javax.transaction.xa.XAResource;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -253,6 +253,17 @@ public class ContextJavaUtil {
                 referrerUrl = wfi.getRequest().getHeader("Referer");
             }
         }
+        private static final String[] sensitiveNameParts = {"password", "passwd", "secret", "token", "credential",
+                "apikey", "api_key", "authorization", "passcode", "authcode", "securitycode", "verificationcode",
+                "verifycode", "totp", "cvv", "cardnumber", "sql"};
+        private static final Set<String> sensitiveExactNames = new HashSet<>(Arrays.asList("code", "pin", "otp"));
+        /** Parameter names that may hold credentials or codes, matched ignoring case; these are left out of the hit's parameterString */
+        static boolean isSensitiveParameterName(String name) {
+            String lower = name.toLowerCase();
+            if (sensitiveExactNames.contains(lower)) return true;
+            for (String part : sensitiveNameParts) if (lower.contains(part)) return true;
+            return false;
+        }
         EntityValue makeAhiValue(ExecutionContextFactoryImpl ecfi) {
             EntityValueBase ahp = (EntityValueBase) ecfi.entityFacade.makeValue("moqui.server.ArtifactHit");
             ahp.put("visitId", visitId);
@@ -268,9 +279,9 @@ public class ContextJavaUtil {
                 StringBuilder ps = new StringBuilder();
                 for (Map.Entry<String, Object> pme: parameters.entrySet()) {
                     Object value = pme.getValue();
-                    if (value == null || ObjectUtilities.isEmpty(value) || value instanceof Map || value instanceof Collection) continue;
+                    if (value == null || value instanceof Map || value instanceof Collection || ObjectUtilities.isEmpty(value)) continue;
                     String key = pme.getKey();
-                    if (key != null && key.contains("password")) continue;
+                    if (key != null && isSensitiveParameterName(key)) continue;
                     if (ps.length() > 0) ps.append(", ");
                     String valString = value.toString();
                     if (valString.length() > 80) valString = valString.substring(0, 80);
@@ -578,7 +589,9 @@ public class ContextJavaUtil {
 
 
     public final static ObjectMapper jacksonMapper = new ObjectMapper()
-            .setSerializationInclusion(JsonInclude.Include.ALWAYS)
+            .setDefaultPropertyInclusion(JsonInclude.Value.construct(
+                        JsonInclude.Include.ALWAYS,
+                        JsonInclude.Include.ALWAYS))
             .enable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).enable(SerializationFeature.INDENT_OUTPUT)
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
             .configure(JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN, true);
@@ -669,7 +682,7 @@ public class ContextJavaUtil {
         @Override protected void afterExecute(Runnable runnable, Throwable throwable) {
             ExecutionContextImpl activeEc = ecfi.activeContext.get();
             if (activeEc != null) {
-                logger.warn("In WorkerThreadPoolExecutor.afterExecute() there is still an ExecutionContext for runnable " + runnable.getClass().getName() + " in thread (" + Thread.currentThread().getId() + ":" + Thread.currentThread().getName() + "), destroying");
+                logger.warn("In WorkerThreadPoolExecutor.afterExecute() there is still an ExecutionContext for runnable " + runnable.getClass().getName() + " in thread (" + Thread.currentThread().threadId() + ":" + Thread.currentThread().getName() + "), destroying");
                 try {
                     activeEc.destroy();
                 } catch (Throwable t) {
@@ -729,7 +742,8 @@ public class ContextJavaUtil {
 
         @Override public V get() throws InterruptedException, ExecutionException { return future.get(); }
         @Override public V get(long l, @NotNull TimeUnit timeUnit) throws InterruptedException, ExecutionException, TimeoutException {
-            return get(l, timeUnit); }
+            return future.get(l, timeUnit);
+        }
 
         @Override public String toString() {
             return "CustomScheduledTask " + (runnable != null ? runnable.getClass().getName() : (callable != null ? callable.getClass().getName() : "[no Runnable or Callable!]"));

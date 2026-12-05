@@ -16,8 +16,8 @@ import groovy.transform.CompileStatic
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
  */
 
-import javax.servlet.http.HttpServletRequest
-import javax.servlet.http.HttpServletResponse
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
 
 import org.moqui.context.ArtifactAuthorizationException
 import org.moqui.impl.context.ExecutionContextImpl
@@ -47,6 +47,11 @@ public class ServiceJsonRpcDispatcher {
         Map callMap = eci.web.getRequestParameters()
         if (callMap._requestBodyJsonList) {
             List callList = (List) callMap._requestBodyJsonList
+            if (callList.size() > 50) {
+                eci.getWeb().sendJsonResponse([jsonrpc:"2.0", id:null,
+                        error:[code:INVALID_REQUEST, message:"Batch too large, maximum 50 calls"]])
+                return
+            }
             List<Map> jsonRespList = []
             for (Object callSingleObj in callList) {
                 if (callSingleObj instanceof Map) {
@@ -55,7 +60,9 @@ public class ServiceJsonRpcDispatcher {
                 } else {
                     jsonRespList.add(callSingle(null, callSingleObj, null))
                 }
+                eci.getMessage().clearAll()
             }
+            eci.getWeb().sendJsonResponse(jsonRespList)
         } else {
             // logger.info("========= JSON-RPC request with map: ${callMap}")
             Map jsonResp = callSingle(callMap.method as String, callMap.params, callMap.id ?: null)

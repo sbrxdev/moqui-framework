@@ -17,14 +17,14 @@ JavaMail API Documentation at: https://java.net/projects/javamail/pages/Home
 For JavaMail JavaDocs see: https://javamail.java.net/nonav/docs/api/index.html
  */
 
-import org.apache.commons.mail.DefaultAuthenticator
-import org.apache.commons.mail.HtmlEmail
+import org.apache.commons.mail2.jakarta.DefaultAuthenticator
+import org.apache.commons.mail2.jakarta.HtmlEmail
 import org.moqui.entity.EntityList
 import org.moqui.entity.EntityValue
 import org.moqui.impl.context.ExecutionContextImpl
 
-import javax.activation.DataSource
-import javax.mail.util.ByteArrayDataSource
+import jakarta.activation.DataSource
+import jakarta.mail.util.ByteArrayDataSource
 import javax.xml.transform.stream.StreamSource
 
 import org.slf4j.Logger
@@ -110,6 +110,10 @@ try {
 
     String smtpHost = emailServer.smtpHost
     int smtpPort = (emailServer.smtpPort ?: "25") as int
+    if (!org.moqui.util.WebUtilities.hostAllowedByConf(smtpHost, org.moqui.util.SystemBinding.getPropOrEnv("email_allowed_hosts"))) {
+        ec.message.addError(ec.resource.expand('Email host ${host} is not in email_allowed_hosts', '', [host:smtpHost]))
+        return
+    }
 
     HtmlEmail email = new HtmlEmail()
     email.setCharset("utf-8")

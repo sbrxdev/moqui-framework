@@ -17,15 +17,15 @@
     For JavaMail JavaDocs see: https://javamail.java.net/nonav/docs/api/index.html
  */
 
-import javax.mail.FetchProfile
-import javax.mail.Flags
-import javax.mail.Folder
-import javax.mail.Message
-import javax.mail.Session
-import javax.mail.Store
-import javax.mail.internet.MimeMessage
-import javax.mail.search.FlagTerm
-import javax.mail.search.SearchTerm
+import jakarta.mail.FetchProfile
+import jakarta.mail.Flags
+import jakarta.mail.Folder
+import jakarta.mail.Message
+import jakarta.mail.Session
+import jakarta.mail.Store
+import jakarta.mail.internet.MimeMessage
+import jakarta.mail.search.FlagTerm
+import jakarta.mail.search.SearchTerm
 
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -50,6 +50,10 @@ String password = emailServer.mailPassword
 String protocol = emailServer.storeProtocol ?: "imaps"
 int port = (emailServer.storePort ?: "993") as int
 String storeFolder = emailServer.storeFolder ?: "INBOX"
+if (!org.moqui.util.WebUtilities.hostAllowedByConf(host, org.moqui.util.SystemBinding.getPropOrEnv("email_allowed_hosts"))) {
+    ec.message.addError(ec.resource.expand('Email host ${host} is not in email_allowed_hosts', '', [host:host]))
+    return
+}
 
 // def urlName = new URLName(protocol, host, port as int, "", user, password)
 Session session = Session.getInstance(System.getProperties())
